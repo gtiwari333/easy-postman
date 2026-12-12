@@ -17,12 +17,13 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 
 /**
- * 工作区数据文件的安全读写工具。
+ * Safe read/write utilities for workspace data files.
  * <p>
- * 数据文件可能被 IDE、AI 或 Git 在外部修改，因此写入必须原子替换，
- * 读取失败时必须保留原文件，不能删除或用默认内容覆盖。
+ * Data files may be modified externally by IDEs, AI tools or Git, so writes must be atomic replacements and a
+ * failed read must preserve the original file: never delete it or overwrite it with default content.
  */
 @Slf4j
 @UtilityClass
@@ -30,22 +31,67 @@ public class SafeFileUtil {
 
     private static final String ABSENT = "";
     /**
-     * 每个数据文件上次加载/保存时的磁盘状态与对应的内存内容，用于跳过无变化的写入和识别自身写入。
+     * Disk state and corresponding in-memory content for each data file at its last load/save, used to skip
+     * unchanged writes and to recognize the app's own writes.
      */
     private static final Map<Path, Baseline> BASELINES = new ConcurrentHashMap<>();
     /**
-     * 加载开始前的磁盘摘要：基准必须对应真正被读取的版本，读取后再取摘要可能拿到之后被外部改写的版本。
+     * Disk digest captured before loading begins: the baseline must correspond to the version actually read;
+     * taking the digest after the read could capture a version rewritten externally in the meantime.
      */
     private static final Map<Path, String> LOADING_DIGESTS = new ConcurrentHashMap<>();
 
-    private record Baseline(String diskDigest, String contentDigest) {
+    /**
+     * @param contentDigest digest of the loaded data serialized in save format; may be computed lazily
+     *                      (see {@link #rememberLoaded(Path, Supplier)})
+     */
+    private record Baseline(String diskDigest, LazyDigest contentDigest) {
+
+        Baseline(String diskDigest, String contentDigest) {
+            this(diskDigest, LazyDigest.of(contentDigest));
+        }
     }
 
     /**
-     * 读取数据文件用于加载，并把这次读到的字节摘要记为待定基准，供随后的 {@link #rememberLoaded} 使用。
-     * 摘要与返回内容来自同一次读取，不会出现“解析的是旧版本、基准却是新版本”的情况。
+     * Content digest computed at most once, on first use.
+     */
+    private static final class LazyDigest {
+        private Supplier<String> content;
+        private String digest;
+
+        private LazyDigest(Supplier<String> content, String digest) {
+            this.content = content;
+            this.digest = digest;
+        }
+
+        static LazyDigest of(String digest) {
+            return new LazyDigest(null, digest);
+        }
+
+        static LazyDigest ofContent(Supplier<String> content) {
+            return new LazyDigest(content, null);
+        }
+
+        synchronized boolean isPending() {
+            return content != null;
+        }
+
+        synchronized String get() {
+            if (content != null) {
+                String value = content.get();
+                digest = value == null ? null : digest(value.getBytes(StandardCharsets.UTF_8));
+                content = null;
+            }
+            return digest;
+        }
+    }
+
+    /**
+     * Reads a data file for loading and records the digest of the bytes read as a pending baseline for the
+     * subsequent {@link #rememberLoaded} call. The digest and the returned content come from the same read, so the
+     * parsed data can never be an older version than the baseline.
      *
-     * @return 文件内容；文件不存在时为空（“不存在”同样记为基准）
+     * @return file content; empty when the file does not exist ("does not exist" is also recorded as a baseline)
      */
     public static Optional<String> readForLoad(Path file) throws IOException {
         Path key = registryKey(file);
@@ -59,13 +105,32 @@ public class SafeFileUtil {
     }
 
     /**
-     * 记录加载基准：加载时的磁盘状态（文件不存在也是一种状态）以及按加载结果重新序列化的内容。
-     * 磁盘状态取自 {@link #readForLoad}；没有进行中的加载时沿用已有基准的磁盘状态（只更新内存内容，
-     * 例如界面在加载后补齐默认数据），都没有时才读取当前磁盘。
+     * Records the load baseline: the on-disk state at load time (a missing file is also a state) and the content
+     * serialized in save format from the loaded result. The disk state comes from {@link #readForLoad}; when no
+     * load is in progress, the disk state of the existing baseline is reused (only the in-memory content is
+     * updated, for example when the UI fills in default data after loading). Only when neither exists is the
+     * current disk state read.
      *
-     * @param loadedContent 加载后的内存数据按保存格式序列化的内容；无法得到时传 {@code null}
+     * @param loadedContent the loaded in-memory data serialized in save format; {@code null} when unavailable
      */
     public static void rememberLoaded(Path file, String loadedContent) {
+        rememberLoaded(file, LazyDigest.of(
+                loadedContent == null ? null : digest(loadedContent.getBytes(StandardCharsets.UTF_8))));
+    }
+
+    /**
+     * Same as {@link #rememberLoaded(Path, String)}, but the loaded data is only serialized when actually needed:
+     * a save whose content equals the disk version read at load time is skipped without serializing anything,
+     * which saves a full serialization when loading large files.
+     * <p>
+     * {@code loadedContent} must serialize the data <b>as loaded</b> (for example by re-parsing the text that was
+     * read), never in-memory objects that may be modified afterwards.
+     */
+    public static void rememberLoaded(Path file, Supplier<String> loadedContent) {
+        rememberLoaded(file, loadedContent == null ? LazyDigest.of(null) : LazyDigest.ofContent(loadedContent));
+    }
+
+    private static void rememberLoaded(Path file, LazyDigest contentDigest) {
         if (file == null) {
             return;
         }
@@ -77,12 +142,13 @@ public class SafeFileUtil {
         }
         BASELINES.put(key, new Baseline(
                 diskDigest != null ? diskDigest : fileDigest(file).orElse(ABSENT),
-                loadedContent == null ? null : digest(loadedContent.getBytes(StandardCharsets.UTF_8))));
+                contentDigest));
     }
 
     /**
-     * 磁盘当前内容（摘要，文件不存在时为 {@code null}）是否就是本进程最近一次加载或保存的版本，
-     * 即内存数据与该磁盘版本一致，不需要重新加载。
+     * Whether the current on-disk content (digest; {@code null} when the file does not exist) is the version most
+     * recently loaded or saved by this process, meaning the in-memory data matches the on-disk version and no
+     * reload is needed.
      */
     public static boolean isLoadedVersion(Path file, String currentDigest) {
         if (file == null) {
@@ -93,15 +159,16 @@ public class SafeFileUtil {
     }
 
     /**
-     * 内容与加载基准相同时不写入：避免仅仅因为切换/退出就重新生成被 Git 删除的文件，
-     * 也避免用未改动的内存数据覆盖用户推迟重新加载的外部修改。
+     * Does not write when the content matches the load baseline: this avoids recreating a file deleted by Git just
+     * because of a switch/exit, and avoids overwriting an external change the user postponed reloading with
+     * unmodified in-memory data.
      *
-     * @return 是否实际写入
+     * @return whether anything was actually written
      */
     public static boolean writeIfChanged(Path target, String content) throws IOException {
         Baseline baseline = BASELINES.get(registryKey(target));
         String contentDigest = digest((content == null ? "" : content).getBytes(StandardCharsets.UTF_8));
-        if (baseline != null && Objects.equals(baseline.contentDigest(), contentDigest)) {
+        if (baseline != null && isUnchangedSinceLoad(baseline, contentDigest)) {
             return false;
         }
         writeStringAtomically(target, content);
@@ -109,7 +176,21 @@ public class SafeFileUtil {
     }
 
     /**
-     * 先写入同目录临时文件，再原子替换目标文件，避免外部读取到半个文件。
+     * While the lazy digest is still pending, content identical to the disk version read at load time is treated as
+     * unchanged (the loaded data normally serializes back to exactly that text), so the loaded data need not be
+     * serialized; otherwise the loaded-content digest is computed and compared.
+     */
+    private static boolean isUnchangedSinceLoad(Baseline baseline, String contentDigest) {
+        LazyDigest loaded = baseline.contentDigest();
+        if (loaded.isPending() && contentDigest.equals(baseline.diskDigest())) {
+            return true;
+        }
+        return Objects.equals(loaded.get(), contentDigest);
+    }
+
+    /**
+     * Writes to a temporary file in the same directory first, then atomically replaces the target file so external
+     * readers never see a half-written file.
      */
     public static void writeStringAtomically(Path target, String content) throws IOException {
         Path absoluteTarget = target.toAbsolutePath();
@@ -136,7 +217,8 @@ public class SafeFileUtil {
     }
 
     /**
-     * 磁盘在上次加载/保存之后被外部修改（例如用户推迟了重新加载）时，覆盖前先备份外部版本。
+     * When the disk content was modified externally after the last load/save (for example, the user postponed a
+     * reload), backs up the external version before overwriting it.
      */
     private static void backupExternalVersion(Path target, String newDigest) {
         Baseline baseline = BASELINES.get(registryKey(target));
@@ -148,8 +230,9 @@ public class SafeFileUtil {
     }
 
     /**
-     * 备份即将被放弃的一份数据内容（例如重载读到、但因本地编辑而未采用的外部版本）。
-     * 读取时该版本已被记为加载基准，之后的保存不会再自动备份它，需要调用方显式备份。
+     * Backs up a data version that is about to be discarded (for example, an external version read during a reload
+     * but not adopted because of local edits). The version was already recorded as the load baseline when read, so
+     * later saves will not back it up automatically; the caller must do so explicitly.
      */
     public static Optional<Path> backupDiscardedVersion(Path file, String content) {
         if (file == null || content == null) {
@@ -163,8 +246,8 @@ public class SafeFileUtil {
     }
 
     /**
-     * 把无法解析的数据文件复制到应用数据目录下的备份目录，原文件保持不变。
-     * 备份放在工作区之外，避免污染工作区所在的 Git 仓库。
+     * Copies an unparseable data file to a backup directory under the application data directory; the original file
+     * is left unchanged. Backups live outside the workspace so they do not pollute the workspace's Git repository.
      */
     public static Optional<Path> backupUnreadable(Path file) {
         return backupUnreadable(file, Paths.get(SystemUtil.getEasyPostmanPath(), "backups", "unreadable"));
@@ -184,7 +267,7 @@ public class SafeFileUtil {
 
     private static Optional<Path> writeBackup(Path file, byte[] content, Path backupDirectory) {
         try {
-            // 以内容摘要命名，同一份内容反复备份时只保留一份。
+            // Name the backup by content digest so repeated backups of the same content keep only one copy.
             String backupName = file.getFileName() + "." + shortDigest(content) + ".bak";
             Path backup = backupDirectory.resolve(backupName);
             if (!Files.exists(backup)) {
@@ -200,7 +283,7 @@ public class SafeFileUtil {
     }
 
     /**
-     * 文件内容的 SHA-256 摘要；文件不存在或不可读时返回空。
+     * SHA-256 digest of the file content; empty when the file does not exist or cannot be read.
      */
     public static Optional<String> fileDigest(Path file) {
         if (file == null || !Files.isRegularFile(file)) {

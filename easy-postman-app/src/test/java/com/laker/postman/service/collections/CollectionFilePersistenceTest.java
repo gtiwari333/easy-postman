@@ -63,6 +63,65 @@ public class CollectionFilePersistenceTest {
         assertEquals(Files.readString(file), "[{\"broken\"");
     }
 
+    @Test
+    public void shouldNotRewriteUnchangedDocumentLoadedFromNonCanonicalFile() throws Exception {
+        Path file = Files.createTempFile("collection-file-store-compact", ".json");
+        CollectionFilePersistence writer = new CollectionFilePersistence(file.toString());
+        writer.save(document("compact-group", "Compact"));
+        String compact = Files.readString(file).replaceAll("\\s+", "");
+        Files.writeString(file, compact);
+        CollectionFilePersistence persistence = new CollectionFilePersistence(file.toString());
+
+        CollectionDocument loaded = persistence.load();
+        persistence.save(loaded);
+        assertEquals(Files.readString(file), compact);
+
+        loaded.getRoots().get(0).asGroup().setName("Renamed");
+        persistence.save(loaded);
+        assertEquals(persistence.load().getRoots().get(0).asGroup().getName(), "Renamed");
+    }
+
+    @Test
+    public void shouldSaveDocumentEditedBeforeFirstSaveOfNonCanonicalFile() throws Exception {
+        Path file = Files.createTempFile("collection-file-store-compact-edit", ".json");
+        new CollectionFilePersistence(file.toString()).save(document("edit-group", "Original"));
+        Files.writeString(file, Files.readString(file).replaceAll("\\s+", ""));
+        CollectionFilePersistence persistence = new CollectionFilePersistence(file.toString());
+
+        CollectionDocument loaded = persistence.load();
+        loaded.getRoots().get(0).asGroup().setName("Edited");
+        persistence.save(loaded);
+
+        assertEquals(persistence.load().getRoots().get(0).asGroup().getName(), "Edited");
+    }
+
+    @Test
+    public void shouldNotRewriteUnchangedNonAsciiDocumentLoadedFromNonCanonicalFile() throws Exception {
+        Path file = Files.createTempFile("collection-file-store-non-ascii", ".json");
+        new CollectionFilePersistence(file.toString()).save(document("non-ascii-group", "接口 – Ünïcødé ✓"));
+        String compact = Files.readString(file).replaceAll("\\n\\s*", "");
+        Files.writeString(file, compact);
+        CollectionFilePersistence persistence = new CollectionFilePersistence(file.toString());
+
+        CollectionDocument loaded = persistence.load();
+        persistence.save(loaded);
+
+        assertEquals(Files.readString(file), compact);
+        assertEquals(loaded.getRoots().get(0).asGroup().getName(), "接口 – Ünïcødé ✓");
+    }
+
+    @Test
+    public void shouldNotRewriteUnchangedDocumentLoadedFromCanonicalFile() throws Exception {
+        Path file = Files.createTempFile("collection-file-store-canonical", ".json");
+        new CollectionFilePersistence(file.toString()).save(document("canonical-group", "Canonical"));
+        Files.setLastModifiedTime(file, java.nio.file.attribute.FileTime.fromMillis(0));
+        CollectionFilePersistence persistence = new CollectionFilePersistence(file.toString());
+
+        persistence.save(persistence.load());
+
+        assertEquals(Files.getLastModifiedTime(file).toMillis(), 0L);
+    }
+
     private CollectionDocument document(String id, String name) {
         RequestGroup group = new RequestGroup(name);
         group.setId(id);

@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import static org.testng.Assert.assertEquals;
@@ -13,6 +14,52 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 
 public class SafeFileUtilTest {
+
+    @Test
+    public void lazyLoadedContentShouldNotBeSerializedWhenSavedContentMatchesDisk() throws Exception {
+        Path target = Files.createTempDirectory("safe-file-lazy").resolve("collections.json");
+        Files.writeString(target, "[1]", StandardCharsets.UTF_8);
+        SafeFileUtil.readForLoad(target);
+        AtomicInteger serializations = new AtomicInteger();
+        SafeFileUtil.rememberLoaded(target, () -> {
+            serializations.incrementAndGet();
+            return "[1]";
+        });
+
+        assertFalse(SafeFileUtil.writeIfChanged(target, "[1]"));
+        assertEquals(serializations.get(), 0);
+    }
+
+    @Test
+    public void lazyLoadedContentShouldBeUsedOnceWhenDiskIsNotCanonical() throws Exception {
+        Path target = Files.createTempDirectory("safe-file-lazy-canonical").resolve("collections.json");
+        Files.writeString(target, "[ 1 ]", StandardCharsets.UTF_8);
+        SafeFileUtil.readForLoad(target);
+        AtomicInteger serializations = new AtomicInteger();
+        SafeFileUtil.rememberLoaded(target, () -> {
+            serializations.incrementAndGet();
+            return "[1]";
+        });
+
+        // In-memory data unchanged: matches the serialized loaded data, so nothing is written
+        assertFalse(SafeFileUtil.writeIfChanged(target, "[1]"));
+        assertFalse(SafeFileUtil.writeIfChanged(target, "[1]"));
+        assertEquals(Files.readString(target), "[ 1 ]");
+        assertEquals(serializations.get(), 1);
+
+        assertTrue(SafeFileUtil.writeIfChanged(target, "[2]"));
+        assertEquals(Files.readString(target), "[2]");
+    }
+
+    @Test
+    public void lazyLoadedContentShouldNotRecreateDeletedFile() throws Exception {
+        Path target = Files.createTempDirectory("safe-file-lazy-absent").resolve("collections.json");
+        assertTrue(SafeFileUtil.readForLoad(target).isEmpty());
+        SafeFileUtil.rememberLoaded(target, () -> "[]");
+
+        assertFalse(SafeFileUtil.writeIfChanged(target, "[]"));
+        assertFalse(Files.exists(target));
+    }
 
     @Test
     public void writeStringAtomicallyShouldReplaceContentWithoutLeavingTempFiles() throws Exception {
@@ -61,7 +108,7 @@ public class SafeFileUtilTest {
         String written = SafeFileUtil.fileDigest(target).orElseThrow();
         assertTrue(SafeFileUtil.isLoadedVersion(target.getParent().resolve("./collections.json"), written));
 
-        // 外部改成 [2] 并重新加载后，回到应用曾写入的 [1] 也是外部修改
+        // After the file is changed externally to [2] and reloaded, going back to the app's previously written [1] is also an external change
         Files.writeString(target, "[2]", StandardCharsets.UTF_8);
         assertEquals(SafeFileUtil.readForLoad(target).orElseThrow(), "[2]");
         SafeFileUtil.rememberLoaded(target, "[2]");
@@ -75,7 +122,7 @@ public class SafeFileUtilTest {
         Files.writeString(target, "[]", StandardCharsets.UTF_8);
         String content = SafeFileUtil.readForLoad(target).orElseThrow();
         String loaded = SafeFileUtil.digest(content.getBytes(StandardCharsets.UTF_8));
-        // 读取完成后、记录基准前文件被外部改写
+        // The file is rewritten externally after the read completes but before the baseline is recorded
         Files.writeString(target, "[{\"external\":true}]", StandardCharsets.UTF_8);
         SafeFileUtil.rememberLoaded(target, content);
 
@@ -89,7 +136,7 @@ public class SafeFileUtilTest {
         assertTrue(SafeFileUtil.readForLoad(target).isEmpty());
         SafeFileUtil.rememberLoaded(target, "[]");
         assertTrue(SafeFileUtil.isLoadedVersion(target, null));
-        // 未修改的空数据不会重新生成被删除的文件
+        // Unchanged empty data does not recreate a deleted file
         assertFalse(SafeFileUtil.writeIfChanged(target, "[]"));
         assertFalse(Files.exists(target));
     }
@@ -129,7 +176,7 @@ public class SafeFileUtilTest {
         }
         Files.delete(backup);
 
-        // 自己的写入不再触发备份
+        // The app's own write no longer triggers a backup
         SafeFileUtil.writeStringAtomically(target, "[]");
         try (Stream<Path> files = Files.list(SafeFileUtil.overwrittenBackupDirectory())) {
             assertTrue(files.noneMatch(p -> p.getFileName().toString().startsWith("mock_servers.json")

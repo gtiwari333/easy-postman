@@ -6,6 +6,7 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
@@ -26,7 +27,8 @@ public class CollectionFilePersistence {
     }
 
     /**
-     * 只切换后续保存的目标文件，不读取；用于已在后台读取好新文件、在 EDT 上与树替换同步切换的场景。
+     * Switches only the target file for subsequent saves without reading; used when the new file has already
+     * been read in the background and the target is switched on the EDT together with replacing the tree.
      */
     public void switchFilePath(String path) {
         if (path == null || path.isBlank()) {
@@ -44,11 +46,24 @@ public class CollectionFilePersistence {
                 File file = new File(filePath);
                 Optional<String> content = SafeFileUtil.readForLoad(file.toPath());
                 if (content.isEmpty()) {
-                    // 文件缺失（例如切换分支删除了它）时按空集合加载，不生成默认文件；示例数据只在新建工作区时写入。
+                    // When the file is missing (for example, it was deleted by switching branches), load an empty
+                    // collection and do not create a default file; sample data is written only when a workspace is created.
                     log.info("Collection file not found, loading empty collections without creating it: {}", filePath);
                     return remember(file, CollectionDocument.empty());
                 }
-                return remember(file, readOrEmpty(file, content.get()));
+                String raw = content.get();
+                CollectionDocument document = readOrEmpty(file, raw);
+                if (document.getRoots().isEmpty()) {
+                    return remember(file, document);
+                }
+                // Re-serializing a large collection is expensive: the baseline digest is only computed when saved
+                // content differs from the text on disk, by re-parsing the text that was read, so it never sees
+                // later in-memory edits. The text is kept as UTF-8 bytes until then: a String holding any
+                // non-Latin-1 character uses two bytes per character.
+                byte[] rawUtf8 = raw.getBytes(StandardCharsets.UTF_8);
+                SafeFileUtil.rememberLoaded(file.toPath(), () -> CollectionDocumentJsonCodec.toJson(
+                        CollectionDocumentJsonCodec.read(new String(rawUtf8, StandardCharsets.UTF_8))).toStringPretty());
+                return document;
             } finally {
                 setFileLoading(false);
             }
@@ -97,7 +112,8 @@ public class CollectionFilePersistence {
         try {
             return CollectionDocumentJsonCodec.read(content);
         } catch (Exception e) {
-            // 外部编辑可能留下不完整的 JSON：保留原文件并备份，不能用默认内容覆盖。
+            // External edits may leave incomplete JSON: keep the original file and back it up; never overwrite it
+            // with default content.
             log.error("Failed to parse collection file, keeping it unchanged: {}", filePath, e);
             SafeFileUtil.backupUnreadable(file.toPath());
             return CollectionDocument.empty();
@@ -105,7 +121,8 @@ public class CollectionFilePersistence {
     }
 
     /**
-     * 以加载结果作为保存基准：内容未变时不写盘（不会重新生成被删除的文件，也不会覆盖推迟重新加载的外部修改）；
+     * Uses the load result as the save baseline: unchanged content is not written (a deleted file is not
+     * recreated, and a postponed external change is not overwritten);
      */
     private CollectionDocument remember(File file, CollectionDocument document) {
         SafeFileUtil.rememberLoaded(file.toPath(), CollectionDocumentJsonCodec.toJson(document).toStringPretty());
