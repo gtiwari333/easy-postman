@@ -163,6 +163,18 @@ mvn -pl easy-postman-app -am -DskipTests clean package
 java -jar easy-postman-app/target/easy-postman-*.jar
 ```
 
+### Faster startup with an AOT/CDS cache (optional)
+
+On JDK 25+, `build/run-aot.sh` (Linux/macOS) or `build\run-aot.bat` (Windows) trains an AOT cache on the first run and reuses it afterwards. On JDK 17–24 it trains and reuses a dynamic CDS archive instead. The first run behaves like a normal launch; close EasyPostman normally so the cache can be written. The cache lives in the user cache directory (`~/.cache/easy-postman`, `~/Library/Caches/easy-postman`, or `%LOCALAPPDATA%\EasyPostman\cache`) and is regenerated when the JAR changes.
+
+```bash
+build/run-aot.sh
+# App arguments are passed through:
+build/run-aot.sh collection run /srv/api-workspace
+```
+
+The scripts use the JDK selected by `JAVA_HOME` (or `java` on `PATH`). The packaged installers bundle JDK 17 and keep their current launch behavior.
+
 📖 [Full build guide (Chinese)](docs/BUILD_zh.md)
 
 ## 🧪 Headless CLI
