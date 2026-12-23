@@ -163,6 +163,18 @@ mvn -pl easy-postman-app -am -DskipTests clean package
 java -jar easy-postman-app/target/easy-postman-*.jar
 ```
 
+### 使用 AOT/CDS 缓存加速启动（可选）
+
+在 JDK 25+ 上，`build/run-aot.sh`（Linux/macOS）或 `build\run-aot.bat`（Windows）会在首次运行时训练 AOT 缓存，之后复用；在 JDK 17–24 上则训练并复用动态 CDS 归档。首次运行与普通启动相同，正常关闭 EasyPostman 后才会写入缓存。缓存位于用户缓存目录（`~/.cache/easy-postman`、`~/Library/Caches/easy-postman` 或 `%LOCALAPPDATA%\EasyPostman\cache`），JAR 变化时会自动重新生成。
+
+```bash
+build/run-aot.sh
+# 应用参数会原样传递：
+build/run-aot.sh collection run /srv/api-workspace
+```
+
+脚本使用 `JAVA_HOME` 指定的 JDK（未设置时使用 `PATH` 中的 `java`）。安装包内置 JDK 17 运行时，启动方式保持不变。
+
 📖 [完整构建指南](docs/BUILD_zh.md)
 
 ## 🧪 无头 CLI
